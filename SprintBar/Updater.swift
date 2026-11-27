@@ -81,9 +81,12 @@ enum AppUpdater {
     static let githubRepo = "SprintBar"
     static let repoWebURL = "https://github.com/\(githubOwner)/\(githubRepo)"
 
-    // 双通道元数据：优先读取 GitHub Releases API（实时准确），失败时回退读取分支 latest.json（免 API 限流）
+    // 三通道高可用元数据：优先走无匿名速率限制的 latest.json（适配办公网共享公网 IP），最后回退 GitHub Releases API
+    private static let manifestURLs: [URL] = [
+        URL(string: "https://raw.githubusercontent.com/\(githubOwner)/\(githubRepo)/main/latest.json")!,
+        URL(string: "https://github.com/\(githubOwner)/\(githubRepo)/raw/main/latest.json")!,
+    ]
     private static let releasesAPIURL = URL(string: "https://api.github.com/repos/\(githubOwner)/\(githubRepo)/releases/latest")!
-    private static let rawManifestURL = URL(string: "https://raw.githubusercontent.com/\(githubOwner)/\(githubRepo)/main/latest.json")!
 
     static var currentVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
@@ -114,9 +117,25 @@ enum AppUpdater {
     static func fetchLatestRelease() async throws -> AppUpdateInfo {
         var lastError: Error?
 
-        // 通道 1：GitHub Releases API
+        // 通道 1 & 2：读取分支 latest.json（无 GitHub API 60次/小时共享 IP 匿名限流，办公网毫秒级响应）
+        for baseURL in manifestURLs {
+            do {
+                var urlComp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+                urlComp.queryItems = [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
+                var req = URLRequest(url: urlComp.url ?? baseURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                req.setValue("SprintBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                    return try JSONDecoder().decode(AppUpdateInfo.self, from: data)
+                }
+            } catch {
+                lastError = error
+            }
+        }
+
+        // 通道 3：GitHub Releases API 兜底（防止用户仅手动在网页端创建了 Release 而未跑 release.sh 更新 latest.json）
         do {
-            var req = URLRequest(url: releasesAPIURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var req = URLRequest(url: releasesAPIURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             req.setValue("SprintBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -138,20 +157,6 @@ enum AppUpdater {
                         htmlURL: rel.htmlURL
                     )
                 }
-            }
-        } catch {
-            lastError = error
-        }
-
-        // 通道 2：分支 latest.json 兜底（防止 GitHub API 匿名限流 403）
-        do {
-            var urlComp = URLComponents(url: rawManifestURL, resolvingAgainstBaseURL: false)!
-            urlComp.queryItems = [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
-            var req = URLRequest(url: urlComp.url ?? rawManifestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-            req.setValue("SprintBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                return try JSONDecoder().decode(AppUpdateInfo.self, from: data)
             }
         } catch {
             lastError = error
