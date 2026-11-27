@@ -1,0 +1,10 @@
+{
+  "version": "1.1.0",
+  "build": "3",
+  "published_at": "2026-11-27T07:45:23Z",
+  "download_url": "https://github.com/boli9527/SprintBar/releases/download/v1.1.0/SprintBar.zip",
+  "dmg_url": "https://github.com/boli9527/SprintBar/releases/download/v1.1.0/SprintBar-1.1.0.dmg",
+  "html_url": "https://github.com/boli9527/SprintBar/releases/tag/v1.1.0",
+  "sha256": "39805b95c6323dc3a23f1fc6846d3b70861dbef399b49860856b8d85cc518138",
+  "notes": "首发远程自动更新版：支持一键无感热更新、UniApp同端合并、提测日与有效开发工作日倒计时"
+}

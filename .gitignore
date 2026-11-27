@@ -1,0 +1,16 @@
+# macOS & Python
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Local runtime outputs & private configs
+logs/
+reports/
+*.env
+local_progress.json
+state_cache.json
+
+# Built artifacts (distributed via GitHub Releases)
+SprintBar.app/
+*.dmg
+*.zip
