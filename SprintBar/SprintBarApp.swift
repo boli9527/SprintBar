@@ -114,6 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "刷新百联 Wiki 任务", action: #selector(menuRefresh), keyEquivalent: "r"))
         if viewModel.totalDirtyCount > 0 {
             menu.addItem(NSMenuItem(title: "同步 \(viewModel.totalDirtyCount) 项变更到 Wiki", action: #selector(menuSyncWiki), keyEquivalent: "s"))
+        } else {
+            menu.addItem(NSMenuItem(title: "同步/修复当前迭代 Wiki 行高亮", action: #selector(menuSyncWiki), keyEquivalent: "s"))
         }
         menu.addItem(NSMenuItem(title: "生成并复制本周周报", action: #selector(menuCopyReport), keyEquivalent: "c"))
         menu.addItem(NSMenuItem(title: "在浏览器打开当前迭代 Wiki", action: #selector(menuOpenWiki), keyEquivalent: "o"))

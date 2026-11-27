@@ -2467,47 +2467,212 @@ def discard_local_changes(cfg: Config, ref_today: dt.date, page_id: Optional[str
 
 
 def _strip_html_text(fragment: str) -> str:
-    # 轻量去标签仅用于精确比对 Confluence storage 单元格文本
+    # 轻量去标签并解码 &amp; / &nbsp; 等实体，确保与 HTMLParser 解析出的文本完全一致
     text = re.sub(r"<[^>]+>", " ", fragment)
-    return clean_text(text)
+    return clean_text(html.unescape(text))
+
+
+GREEN_HIGHLIGHT_HEX = "#e3fcef"
+GREEN_HIGHLIGHT_CLASS = f"highlight-{GREEN_HIGHLIGHT_HEX}"
+
+
+def _format_td_open_tag(open_tag: str, mark_green: bool, ensure_right_align: bool = False) -> str:
+    """
+    无损更新 Confluence storage <td> 开标签的背景高亮属性：
+    - mark_green=True：添加 class="highlight-#e3fcef" 与 data-highlight-colour="#e3fcef"
+    - mark_green=False：移除绿色高亮 class 与 data-highlight-colour 属性
+    """
+    tag = open_tag
+    if mark_green:
+        cls_m = re.search(r'\bclass=(["\'])(.*?)\1', tag, flags=re.IGNORECASE)
+        if cls_m:
+            quote = cls_m.group(1)
+            tokens = [t for t in cls_m.group(2).split() if not t.lower().startswith("highlight-#")]
+            tokens.insert(0, GREEN_HIGHLIGHT_CLASS)
+            new_cls = f'class={quote}{" ".join(tokens)}{quote}'
+            tag = tag[: cls_m.start()] + new_cls + tag[cls_m.end() :]
+        else:
+            tag = re.sub(r"^<td\b", f'<td class="{GREEN_HIGHLIGHT_CLASS}"', tag, count=1, flags=re.IGNORECASE)
+
+        if re.search(r'\bdata-highlight-colour=(["\']).*?\1', tag, flags=re.IGNORECASE):
+            tag = re.sub(
+                r'\bdata-highlight-colour=(["\']).*?\1',
+                f'data-highlight-colour="{GREEN_HIGHLIGHT_HEX}"',
+                tag,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        else:
+            tag = re.sub(r"\s*>$", f' data-highlight-colour="{GREEN_HIGHLIGHT_HEX}">', tag, count=1)
+
+        if ensure_right_align and not re.search(r"\bstyle=", tag, flags=re.IGNORECASE):
+            tag = re.sub(r"\s*>$", ' style="text-align: right;">', tag, count=1)
+    else:
+        cls_m = re.search(r'\s*\bclass=(["\'])(.*?)\1', tag, flags=re.IGNORECASE)
+        if cls_m:
+            quote = cls_m.group(1)
+            tokens = [t for t in cls_m.group(2).split() if not t.lower().startswith("highlight-#")]
+            if tokens:
+                new_cls = f' class={quote}{" ".join(tokens)}{quote}'
+                tag = tag[: cls_m.start()] + new_cls + tag[cls_m.end() :]
+            else:
+                tag = tag[: cls_m.start()] + tag[cls_m.end() :]
+        tag = re.sub(r'\s*\bdata-highlight-colour=(["\']).*?\1', "", tag, flags=re.IGNORECASE)
+    return tag
+
+
+def _extract_int_attr(open_tag: str, attr_name: str, default: int = 1) -> int:
+    m = re.search(rf'\b{attr_name}=(["\']?)(\d+)\1', open_tag, flags=re.IGNORECASE)
+    if m:
+        try:
+            return max(1, int(m.group(2)))
+        except ValueError:
+            return default
+    return default
+
+
+def _build_patched_tr(
+    tr_str: str,
+    td_matches: Sequence[re.Match[str]],
+    done_phys_idx: int,
+    new_done: bool,
+    new_inner: Optional[str],
+) -> str:
+    """
+    构造更新后的整行 <tr>：
+    - 将本行所有非跨行共享（rowspan==1 且 colspan==1）的 <td> 同步标绿或去绿
+    - 若提供了 new_inner，则同步更新完成日期单元格内容（并在首次填日期时补齐右对齐样式）
+    """
+    pieces: List[str] = []
+    cursor = 0
+    for idx, td_m in enumerate(td_matches):
+        pieces.append(tr_str[cursor : td_m.start()])
+        open_tag, inner_html, close_tag = td_m.group(1), td_m.group(2), td_m.group(3)
+        rspan = _extract_int_attr(open_tag, "rowspan", 1)
+        cspan = _extract_int_attr(open_tag, "colspan", 1)
+        is_done_cell = idx == done_phys_idx
+        if rspan == 1 and cspan == 1:
+            open_tag = _format_td_open_tag(
+                open_tag,
+                mark_green=new_done,
+                ensure_right_align=(is_done_cell and new_done),
+            )
+        if is_done_cell and new_inner is not None:
+            inner_html = new_inner
+        pieces.append(f"{open_tag}{inner_html}{close_tag}")
+        cursor = td_m.end()
+    pieces.append(tr_str[cursor:])
+    return "".join(pieces)
 
 
 def patch_storage_done_dates(
     storage_html: str,
     owner_keywords: Sequence[str],
     changes: Sequence[Dict[str, object]],
-) -> Tuple[str, List[str], List[str]]:
+    auto_fix_green: bool = True,
+) -> Tuple[str, List[str], List[str], int]:
     """
-    安全无损修改 Confluence storage XHTML 中本人任务行的「完成日期（自测过）」单元格内容：
-    - 仅替换目标 <td>...</td> 内部文字（保留原 <td ...> 标签属性与样式）
-    - 整页其余所有行、样式、宏与同事内容 100% 字节级保持不变
+    安全修改 Confluence storage XHTML 中本人任务行的完成状态：
+    - 精确跟踪 rowspan/colspan 计算逻辑列对应的真实 <td> 下标，防止跨行单元格导致列错位
+    - 完成时将本人所在行标记为 Confluence 标准绿色（#e3fcef）并填入完成日期；取消时移除绿色并清空日期
+    - 自动补齐同页面中本人已填完成日期但漏标绿色的历史行
+    - 整页其余所有行、宏与同事内容 100% 字节级保持不变
     """
-    owner_lowers = [k.lower() for k in owner_keywords]
-    tr_iter = list(re.finditer(r"<tr\b[^>]*>.*?</tr>", storage_html, flags=re.DOTALL | re.IGNORECASE))
-    if not tr_iter:
-        raise RuntimeError("Wiki 页面中未找到表格行，已中止写入以保护页面。")
+    owner_lowers = [k.lower() for k in owner_keywords if k.strip()]
+    table_iter = list(re.finditer(r"<table\b[^>]*>.*?</table>", storage_html, flags=re.DOTALL | re.IGNORECASE))
+    if not table_iter:
+        raise RuntimeError("Wiki 页面中未找到任务表格，已中止写入以保护页面。")
 
-    # 从表头行确认任务列、开发人列、完成日期列索引
-    title_col = 0
-    owner_col = 1
-    done_col = -1
-    for m in tr_iter[:5]:
-        cells = re.findall(r"<(?:th|td)\b[^>]*>.*?</(?:th|td)>", m.group(0), flags=re.DOTALL | re.IGNORECASE)
-        headers = [_strip_html_text(c) for c in cells]
-        cmap = map_columns(headers)
-        if cmap["done_date"]:
-            done_col = cmap["done_date"][0]
-            if cmap["title"]:
-                title_col = cmap["title"][0]
-            if cmap["owner"]:
-                owner_col = cmap["owner"][0]
-            break
+    # 汇总页面内所有本人任务行的精确定位信息
+    parsed_rows: List[Dict[str, object]] = []
+    found_done_header = False
 
-    if done_col < 0:
+    for tbl_m in table_iter:
+        tbl_start = tbl_m.start()
+        tbl_str = tbl_m.group(0)
+        tr_iter = list(re.finditer(r"<tr\b[^>]*>.*?</tr>", tbl_str, flags=re.DOTALL | re.IGNORECASE))
+        if not tr_iter:
+            continue
+
+        title_col = 0
+        owner_col = 1
+        done_col = -1
+        header_tr_idx = -1
+        for idx, m in enumerate(tr_iter[:5]):
+            cells = re.findall(r"<(?:th|td)\b[^>]*>.*?</(?:th|td)>", m.group(0), flags=re.DOTALL | re.IGNORECASE)
+            headers = [_strip_html_text(c) for c in cells]
+            cmap = map_columns(headers)
+            if cmap["done_date"]:
+                done_col = cmap["done_date"][0]
+                if cmap["title"]:
+                    title_col = cmap["title"][0]
+                if cmap["owner"]:
+                    owner_col = cmap["owner"][0]
+                header_tr_idx = idx
+                found_done_header = True
+                break
+
+        if done_col < 0:
+            continue
+
+        active_spans: Dict[int, int] = {}
+        for tr_idx, tr_m in enumerate(tr_iter):
+            if tr_idx <= header_tr_idx:
+                continue
+            tr_str = tr_m.group(0)
+            td_matches = list(re.finditer(r"(<td\b[^>]*>)(.*?)(</td>)", tr_str, flags=re.DOTALL | re.IGNORECASE))
+
+            # 计算逻辑列 -> 当前行物理 td 索引映射，同时维护跨行 rowspan 占用
+            logical_to_phys: Dict[int, int] = {}
+            next_spans: Dict[int, int] = {col: rem - 1 for col, rem in active_spans.items() if rem > 1}
+            logical_col = 0
+            for phys_idx, td_m in enumerate(td_matches):
+                while active_spans.get(logical_col, 0) > 0:
+                    logical_col += 1
+                open_tag = td_m.group(1)
+                rspan = _extract_int_attr(open_tag, "rowspan", 1)
+                cspan = _extract_int_attr(open_tag, "colspan", 1)
+                for c_off in range(cspan):
+                    logical_to_phys[logical_col + c_off] = phys_idx
+                    if rspan > 1:
+                        next_spans[logical_col + c_off] = rspan - 1
+                logical_col += cspan
+            active_spans = next_spans
+
+            # 跳过整行合并的需求分组 Banner 行
+            if len(td_matches) == 1 and _extract_int_attr(td_matches[0].group(1), "colspan", 1) >= 3:
+                continue
+            if title_col not in logical_to_phys or owner_col not in logical_to_phys or done_col not in logical_to_phys:
+                continue
+
+            p_title = logical_to_phys[title_col]
+            p_owner = logical_to_phys[owner_col]
+            p_done = logical_to_phys[done_col]
+            if len({p_title, p_owner, p_done}) < 3:
+                continue
+
+            cell_title = _strip_html_text(td_matches[p_title].group(2))
+            cell_owner = _strip_html_text(td_matches[p_owner].group(2)).lower()
+            cell_done_text = _strip_html_text(td_matches[p_done].group(2))
+            if owner_lowers and not any(kw in cell_owner for kw in owner_lowers):
+                continue
+
+            parsed_rows.append(
+                {
+                    "abs_start": tbl_start + tr_m.start(),
+                    "abs_end": tbl_start + tr_m.end(),
+                    "tr_str": tr_str,
+                    "td_matches": td_matches,
+                    "done_phys_idx": p_done,
+                    "norm_title": normalize_detail_key(cell_title),
+                    "done_text": cell_done_text,
+                }
+            )
+
+    if not found_done_header:
         raise RuntimeError("未在表头中定位到「完成日期（自测过）」列，已中止写入以保护页面。")
 
-    # 预计算每一行待替换的绝对字符区间 (start, end, replacement)
-    replacements: List[Tuple[int, int, str]] = []
+    row_edits: Dict[Tuple[int, int], str] = {}
     synced_ids: List[str] = []
     failed_msgs: List[str] = []
 
@@ -2518,49 +2683,60 @@ def patch_storage_done_dates(
         new_date = str(ch.get("done_date", "")).strip()
         new_inner = html.escape(new_date) if (new_done and new_date) else "<br />"
 
-        matched_spans: List[Tuple[int, int]] = []
-        for tr_m in tr_iter:
-            tr_start = tr_m.start()
-            tr_str = tr_m.group(0)
-            td_matches = list(re.finditer(r"(<td\b[^>]*>)(.*?)(</td>)", tr_str, flags=re.DOTALL | re.IGNORECASE))
-            if len(td_matches) <= max(title_col, owner_col, done_col):
-                continue
-            cell_title = _strip_html_text(td_matches[title_col].group(2))
-            cell_owner = _strip_html_text(td_matches[owner_col].group(2)).lower()
-            if not any(kw in cell_owner for kw in owner_lowers):
-                continue
-            if normalize_detail_key(cell_title) != target_norm:
-                continue
-            inner_start = tr_start + td_matches[done_col].start(2)
-            inner_end = tr_start + td_matches[done_col].end(2)
-            matched_spans.append((inner_start, inner_end))
-
-        if len(matched_spans) == 1:
-            s, e = matched_spans[0]
-            replacements.append((s, e, new_inner))
+        hits = [r for r in parsed_rows if r["norm_title"] == target_norm]
+        if len(hits) == 1:
+            r = hits[0]
+            key = (int(r["abs_start"]), int(r["abs_end"]))
+            new_tr = _build_patched_tr(
+                str(r["tr_str"]),
+                r["td_matches"],  # type: ignore[arg-type]
+                int(r["done_phys_idx"]),
+                new_done=new_done,
+                new_inner=new_inner,
+            )
+            row_edits[key] = new_tr
             synced_ids.append(tid)
-        elif len(matched_spans) == 0:
+        elif len(hits) == 0:
             failed_msgs.append(f"未在 Wiki 页面找到匹配行：{ch.get('raw_subtask', tid)}")
         else:
             failed_msgs.append(f"Wiki 页面存在重复同名行，为安全跳过：{ch.get('raw_subtask', tid)}")
 
-    if not replacements:
-        return storage_html, synced_ids, failed_msgs
+    # 自动检查本页本人已填完成日期（如之前同步过日期但漏标绿色）的行，顺带补齐整行绿色高亮
+    repaired_count = 0
+    if auto_fix_green:
+        for r in parsed_rows:
+            key = (int(r["abs_start"]), int(r["abs_end"]))
+            if key in row_edits:
+                continue
+            done_txt = str(r["done_text"]).strip()
+            if done_txt and (
+                classify_status(done_txt) == "done"
+                or extract_date_from_text(done_txt, dt.date.today()) is not None
+            ):
+                orig_tr = str(r["tr_str"])
+                fixed_tr = _build_patched_tr(
+                    orig_tr,
+                    r["td_matches"],  # type: ignore[arg-type]
+                    int(r["done_phys_idx"]),
+                    new_done=True,
+                    new_inner=None,
+                )
+                if fixed_tr != orig_tr:
+                    row_edits[key] = fixed_tr
+                    repaired_count += 1
 
-    # 从后往前切片替换，确保字符偏移互不影响
+    if not row_edits:
+        return storage_html, synced_ids, failed_msgs, 0
+
+    # 按区间从后往前无损替换
     updated = storage_html
-    for s, e, rep in sorted(replacements, key=lambda x: x[0], reverse=True):
+    for (s, e), rep in sorted(row_edits.items(), key=lambda x: x[0][0], reverse=True):
         updated = updated[:s] + rep + updated[e:]
-    return updated, synced_ids, failed_msgs
+    return updated, synced_ids, failed_msgs, repaired_count
 
 
 def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Optional[str] = None) -> Dict[str, object]:
     overrides = load_local_progress()
-    if not overrides:
-        state = build_app_state(cfg, ref_today)
-        state["sync_message"] = "当前没有待同步的本地进度变更。"
-        return state
-
     by_page: Dict[str, List[Dict[str, object]]] = {}
     for tid, ov in overrides.items():
         pid = str(ov.get("page_id", "")).strip()
@@ -2575,6 +2751,10 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
         item["task_id"] = tid
         by_page.setdefault(pid, []).append(item)
 
+    # 若指定了 page_id（如右键或按钮手动触发同步），即使本地无新勾选也允许巡检补齐该页本人漏标绿的已完成行
+    if not by_page and page_id:
+        by_page[page_id] = []
+
     if not by_page:
         state = build_app_state(cfg, ref_today)
         state["sync_message"] = "当前迭代没有待同步的本地变更。"
@@ -2582,6 +2762,7 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
 
     client = ConfluenceClient(cfg)
     total_synced = 0
+    total_repaired = 0
     errors: List[str] = []
 
     for pid, changes in by_page.items():
@@ -2590,9 +2771,16 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
             cur_ver = int((page.get("version") or {}).get("number", 0))
             title = str(page.get("title", ""))
             storage_val = str(((page.get("body") or {}).get("storage") or {}).get("value", ""))
-            new_storage, synced_ids, fail_msgs = patch_storage_done_dates(storage_val, cfg.wiki_owner_keywords, changes)
+            new_storage, synced_ids, fail_msgs, repaired_cnt = patch_storage_done_dates(
+                storage_val, cfg.wiki_owner_keywords, changes, auto_fix_green=True
+            )
             errors.extend(fail_msgs)
-            if synced_ids and new_storage != storage_val:
+            if (synced_ids or repaired_cnt > 0) and new_storage != storage_val:
+                msg_parts: List[str] = []
+                if synced_ids:
+                    msg_parts.append(f"同步 {len(synced_ids)} 项任务自测完成进度")
+                if repaired_cnt > 0:
+                    msg_parts.append(f"补齐 {repaired_cnt} 行绿色完成高亮")
                 payload = {
                     "id": pid,
                     "type": "page",
@@ -2600,7 +2788,7 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
                     "version": {
                         "number": cur_ver + 1,
                         "minorEdit": True,
-                        "message": f"SprintBar 同步 {len(synced_ids)} 项任务自测完成进度",
+                        "message": "SprintBar " + "，".join(msg_parts),
                     },
                     "body": {
                         "storage": {
@@ -2613,6 +2801,11 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
                 for sid in synced_ids:
                     overrides.pop(sid, None)
                 total_synced += len(synced_ids)
+                total_repaired += repaired_cnt
+            elif synced_ids:
+                # Wiki 上已经是相同状态，直接清理本地多余覆盖记录
+                for sid in synced_ids:
+                    overrides.pop(sid, None)
         except Exception as exc:
             errors.append(str(exc))
 
@@ -2620,10 +2813,14 @@ def sync_local_progress_to_wiki(cfg: Config, ref_today: dt.date, page_id: Option
     state = build_app_state(cfg, ref_today)
     if errors:
         state["sync_error"] = "；".join(errors)
-    if total_synced > 0:
-        state["sync_message"] = f"已安全同步 {total_synced} 项进度到百联 Wiki。"
+    if total_synced > 0 and total_repaired > 0:
+        state["sync_message"] = f"已同步 {total_synced} 项进度到 Wiki，并自动补齐 {total_repaired} 行绿色标记。"
+    elif total_synced > 0:
+        state["sync_message"] = f"已安全同步 {total_synced} 项进度并标绿到百联 Wiki。"
+    elif total_repaired > 0:
+        state["sync_message"] = f"已将 Wiki 上 {total_repaired} 项已完成任务行补齐绿色标记。"
     elif not errors:
-        state["sync_message"] = "Wiki 已是最新状态，无需写入。"
+        state["sync_message"] = "Wiki 已是最新状态，无需重复写入。"
     return state
 
 

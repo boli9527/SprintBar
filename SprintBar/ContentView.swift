@@ -924,11 +924,14 @@ private struct TaskRowCard: View {
                 .help(task.isMultiPlatform ? "一键全选/取消全部端（也可在下方逐个端打钩）" : "切换本地完成状态")
 
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text(task.groupTitle)
-                            .font(.system(size: 12, weight: .semibold))
+                    // 主标题（大字加粗）：展示具体子任务内容，一眼区分不同任务
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(task.subtaskTitle)
+                            .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(task.done ? .secondary : .primary)
-                            .lineLimit(1)
+                            .strikethrough(task.done, color: .secondary.opacity(0.6))
+                            .lineSpacing(1.5)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         Spacer(minLength: 4)
 
@@ -952,24 +955,27 @@ private struct TaskRowCard: View {
                                 .background(Color.orange.opacity(0.16), in: Capsule())
                                 .foregroundStyle(.orange)
                         }
-
-                        if !task.ticketID.isEmpty {
-                            Text(task.ticketID)
-                                .font(.system(size: 9.8, weight: .medium, design: .monospaced))
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
-                                .foregroundStyle(.secondary)
-                        }
                     }
 
-                    if task.subtaskTitle != task.groupTitle {
-                        Text(task.subtaskTitle)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(task.done ? .tertiary : .secondary)
-                            .strikethrough(task.done, color: .secondary.opacity(0.6))
-                            .lineSpacing(1.5)
-                            .fixedSize(horizontal: false, vertical: true)
+                    // 副标题（小字弱化）：展示所属需求分组大标题与工单号
+                    if (task.groupTitle != task.subtaskTitle && !task.groupTitle.isEmpty) || !task.ticketID.isEmpty {
+                        HStack(spacing: 5) {
+                            if task.groupTitle != task.subtaskTitle && !task.groupTitle.isEmpty {
+                                Text(task.groupTitle)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                            }
+
+                            if !task.ticketID.isEmpty {
+                                Text(task.ticketID)
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
                     }
 
                     HStack(spacing: 5) {

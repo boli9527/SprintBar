@@ -453,10 +453,7 @@ final class SprintViewModel: ObservableObject {
     }
 
     func syncCurrentIterationToWiki() {
-        guard let cur = currentIteration, cur.dirtyTasksCount > 0 else {
-            showToast("当前迭代没有待同步的本地变更", isError: false)
-            return
-        }
+        guard let cur = currentIteration else { return }
         isSyncingWiki = true
         Task {
             defer { isSyncingWiki = false }
