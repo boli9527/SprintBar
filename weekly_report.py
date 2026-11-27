@@ -228,6 +228,8 @@ class WikiTask:
     owner_matched: bool = False
     platform_hint: str = ""
     note: str = ""
+    banner_raw: str = ""
+    related_links: List[Dict[str, object]] = field(default_factory=list)
     source_page: str = ""
     raw_row: str = ""
 
@@ -660,14 +662,18 @@ class ConfluenceContentParser(HTMLParser):
         # 表格解析状态（支持嵌套表跳过，仅采集主表）
         self._table_depth: int = 0
         self._current_table_heading: str = ""
-        self._current_table_rows: List[List[Tuple[str, int, int, bool]]] = []
-        self._current_row: Optional[List[Tuple[str, int, int, bool]]] = None
+        self._current_table_rows: List[List[Tuple[str, int, int, bool, List[Tuple[str, str]]]]] = []
+        self._current_row: Optional[List[Tuple[str, int, int, bool, List[Tuple[str, str]]]]] = None
         self._in_cell: bool = False
         self._cell_is_header: bool = False
         self._cell_rowspan: int = 1
         self._cell_colspan: int = 1
         self._cell_buf: List[str] = []
+        self._cell_links: List[Tuple[str, str]] = []
+        self._in_cell_a_href: Optional[str] = None
+        self._cell_a_buf: List[str] = []
         self.tables: List[Tuple[str, List[List[str]]]] = []
+        self.table_links: List[List[List[List[Tuple[str, str]]]]] = []
 
         # 任务列表解析状态（仅收集表格外的独立列表，避免与单元格内列表重复）
         self._ul_stack: List[bool] = []  # 是否为 inline-task-list
@@ -711,9 +717,15 @@ class ConfluenceContentParser(HTMLParser):
                 self._cell_rowspan = self._safe_span(attr_map.get("rowspan"))
                 self._cell_colspan = self._safe_span(attr_map.get("colspan"))
                 self._cell_buf = []
+                self._cell_links = []
+                self._in_cell_a_href = None
+                self._cell_a_buf = []
                 return
             if self._in_cell:
-                if t == "br":
+                if t == "a" and attr_map.get("href"):
+                    self._in_cell_a_href = attr_map["href"].strip()
+                    self._cell_a_buf = []
+                elif t == "br":
                     self._cell_buf.append(" ")
                 elif t == "time" and attr_map.get("datetime"):
                     self._cell_buf.append(f" {attr_map['datetime']} ")
@@ -749,19 +761,37 @@ class ConfluenceContentParser(HTMLParser):
 
         if t == "table":
             if self._table_depth == 1:
-                expanded = self._expand_table(self._current_table_rows)
+                expanded, expanded_links = self._expand_table(self._current_table_rows)
                 if expanded:
                     self.tables.append((self._current_table_heading, expanded))
+                    self.table_links.append(expanded_links)
                 self._current_table_rows = []
             self._table_depth = max(0, self._table_depth - 1)
             return
 
         if self._table_depth == 1:
+            if t == "a" and self._in_cell and self._in_cell_a_href is not None:
+                a_text = clean_text("".join(self._cell_a_buf))
+                self._cell_links.append((a_text, self._in_cell_a_href))
+                self._in_cell_a_href = None
+                self._cell_a_buf = []
+                return
             if t in ("td", "th") and self._in_cell and self._current_row is not None:
                 cell_text = clean_text("".join(self._cell_buf))
-                self._current_row.append((cell_text, self._cell_rowspan, self._cell_colspan, self._cell_is_header))
+                # 兼容单元格内未加 <a> 标签直接粘贴的裸 URL
+                known_hrefs = {h for _, h in self._cell_links}
+                for raw_u in re.findall(r"https?://[^\s\"'<>）)】]+", cell_text):
+                    if raw_u not in known_hrefs:
+                        self._cell_links.append(("", raw_u))
+                        known_hrefs.add(raw_u)
+                self._current_row.append(
+                    (cell_text, self._cell_rowspan, self._cell_colspan, self._cell_is_header, list(self._cell_links))
+                )
                 self._in_cell = False
                 self._cell_buf = []
+                self._cell_links = []
+                self._in_cell_a_href = None
+                self._cell_a_buf = []
                 return
             if t == "tr" and self._current_row is not None:
                 if any(c[0] for c in self._current_row):
@@ -788,33 +818,44 @@ class ConfluenceContentParser(HTMLParser):
             self._heading_buf.append(data)
         elif self._table_depth == 1 and self._in_cell:
             self._cell_buf.append(data)
+            if self._in_cell_a_href is not None:
+                self._cell_a_buf.append(data)
         elif self._table_depth == 0 and self._in_li:
             self._li_buf.append(data)
 
     @staticmethod
-    def _expand_table(raw_rows: List[List[Tuple[str, int, int, bool]]]) -> List[List[str]]:
-        # 展开 rowspan / colspan，避免合并单元格导致后续任务行丢失需求名或工单号
+    def _expand_table(
+        raw_rows: List[List[Tuple[str, int, int, bool, List[Tuple[str, str]]]]]
+    ) -> Tuple[List[List[str]], List[List[List[Tuple[str, str]]]]]:
+        # 展开 rowspan / colspan，同步保留每个单元格内的超链接列表
         grid: List[List[Optional[str]]] = []
+        link_grid: List[List[Optional[List[Tuple[str, str]]]]] = []
         for r_idx, row in enumerate(raw_rows):
             while len(grid) <= r_idx:
                 grid.append([])
+                link_grid.append([])
             c_idx = 0
-            for text, rowspan, colspan, _ in row:
+            for text, rowspan, colspan, _, clinks in row:
                 while c_idx < len(grid[r_idx]) and grid[r_idx][c_idx] is not None:
                     c_idx += 1
                 for dr in range(rowspan):
                     target_r = r_idx + dr
                     while len(grid) <= target_r:
                         grid.append([])
+                        link_grid.append([])
                     while len(grid[target_r]) < c_idx + colspan:
                         grid[target_r].append(None)
+                        link_grid[target_r].append(None)
                     for dc in range(colspan):
                         if grid[target_r][c_idx + dc] is None:
                             grid[target_r][c_idx + dc] = text
+                            link_grid[target_r][c_idx + dc] = list(clinks)
                 c_idx += colspan
 
         max_cols = max((len(r) for r in grid), default=0)
-        return [[cell or "" for cell in (r + [None] * (max_cols - len(r)))] for r in grid]
+        text_out = [[cell or "" for cell in (r + [None] * (max_cols - len(r)))] for r in grid]
+        links_out = [[cell if cell is not None else [] for cell in (r + [None] * (max_cols - len(r)))] for r in link_grid]
+        return text_out, links_out
 
 
 class ConfluenceClient:
@@ -1225,6 +1266,108 @@ def extract_qa_date_from_html(
     return resolve_qa_date(release_date, explicit, ref_today)
 
 
+def _normalize_wiki_link_url(href: str, wiki_base_url: str) -> str:
+    u = html.unescape((href or "").strip())
+    if not u or u.startswith(("#", "javascript:", "mailto:")):
+        return ""
+    # 过滤 Confluence @用户 个人资料页链接，避免误识别为需求文档
+    if "/display/~" in u or "userprofile.action" in u:
+        return ""
+    base = wiki_base_url.rstrip("/")
+    if u.startswith("/"):
+        u = f"{base}{u}"
+    # 修正部分历史页面手误写出的嵌套域名，如 https://wiki.ibl.cn/jira.ibl.cn/browse/BLYD-xxx
+    u = re.sub(r"^https?://[^/]+/(jira\.ibl\.cn/)", r"https://\1", u, flags=re.IGNORECASE)
+    return u
+
+
+def _classify_related_link(url: str, anchor_text: str, from_wiki: bool = True) -> Dict[str, object]:
+    low_u = url.lower()
+    low_t = (anchor_text or "").lower()
+    combined = f"{low_t} {low_u}"
+
+    if any(k in combined for k in ("prd", "需求文档", "产品文档", "axure", "modao", "墨刀", "原型")):
+        kind, label = "prd", "PRD 文档"
+    elif any(k in combined for k in ("lanhu", "figma", "mastergo", "codesign", "蓝湖", "设计稿", "ui稿", "视觉")):
+        kind, label = "design", "UI 设计稿"
+    elif "jira." in low_u or "/browse/" in low_u:
+        kind, label = "jira", "Jira 需求单"
+    elif "wiki." in low_u or "/pages/" in low_u or any(k in low_t for k in ("方案", "接口", "技术", "文档")):
+        kind, label = "wiki", "Wiki 文档"
+    else:
+        kind, label = "link", "相关链接"
+
+    display_title = clean_text(anchor_text)
+    if not display_title or display_title.startswith("http"):
+        # 从 URL 提取简短可读标识
+        m_ticket = TICKET_RE.search(url)
+        if kind == "jira" and m_ticket:
+            display_title = m_ticket.group(1).upper()
+        else:
+            parsed = urllib.parse.urlparse(url)
+            display_title = parsed.netloc + (parsed.path[:28] if parsed.path and parsed.path != "/" else "")
+
+    return {
+        "label": label,
+        "title": display_title,
+        "url": url,
+        "kind": kind,
+        "from_wiki": from_wiki,
+    }
+
+
+def _extract_non_table_doc_links(
+    html_body: str, wiki_base_url: str
+) -> Tuple[Dict[str, List[Tuple[str, str]]], Dict[str, List[Tuple[str, str]]]]:
+    """
+    扫描页面非表格区域（如顶部的「承接清单」段落），按工单号和需求标题归集关联超链接（如 PRD / Jira / 蓝湖）。
+    """
+    by_ticket: Dict[str, List[Tuple[str, str]]] = {}
+    by_title: Dict[str, List[Tuple[str, str]]] = {}
+    non_tbl = re.sub(r"<table[\s\S]*?</table>", "\n", html_body, flags=re.IGNORECASE)
+    # 按换行块标签拆分为独立逻辑行
+    segments = re.split(r"<br\b[^>]*/?>|</p>|</div>|</li>|</h[1-6]>", non_tbl, flags=re.IGNORECASE)
+    for seg in segments:
+        a_matches = re.findall(r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', seg, flags=re.IGNORECASE)
+        plain_seg = clean_text(html.unescape(re.sub(r"<[^>]+>", " ", seg)))
+        raw_urls = re.findall(r"https?://[^\s\"'<>）)】]+", plain_seg)
+        if not a_matches and not raw_urls:
+            continue
+
+        seg_links: List[Tuple[str, str]] = []
+        seen_u: set[str] = set()
+        for href, inner in a_matches:
+            norm_u = _normalize_wiki_link_url(href, wiki_base_url)
+            if norm_u and norm_u not in seen_u:
+                txt = clean_text(html.unescape(re.sub(r"<[^>]+>", " ", inner)))
+                seg_links.append((txt, norm_u))
+                seen_u.add(norm_u)
+        for ru in raw_urls:
+            norm_u = _normalize_wiki_link_url(ru, wiki_base_url)
+            if norm_u and norm_u not in seen_u:
+                seg_links.append(("", norm_u))
+                seen_u.add(norm_u)
+        if not seg_links:
+            continue
+
+        for tm in TICKET_RE.finditer(plain_seg):
+            tk = tm.group(1).upper()
+            by_ticket.setdefault(tk, []).extend(seg_links)
+        _, parsed_title = parse_banner_row(plain_seg)
+        norm_t = normalize_detail_key(parsed_title)
+        if norm_t and len(norm_t) >= 3:
+            by_title.setdefault(norm_t, []).extend(seg_links)
+    return by_ticket, by_title
+
+
+def _infer_jira_base_url(wiki_base_url: str) -> str:
+    parsed = urllib.parse.urlparse(wiki_base_url)
+    host = parsed.netloc.lower()
+    if host.startswith("wiki."):
+        return f"{parsed.scheme or 'https'}://jira.{host[5:]}"
+    return ""
+
+
 def parse_tasks_from_page(
     page: Dict[str, object],
     owner_keywords: Sequence[str],
@@ -1252,6 +1395,8 @@ def parse_tasks_from_page(
 
     parser = ConfluenceContentParser()
     parser.feed(html_body)
+    doc_links_by_ticket, doc_links_by_title = _extract_non_table_doc_links(html_body, wiki_base_url)
+    jira_base = _infer_jira_base_url(wiki_base_url)
 
     owner_lowers = [k.lower() for k in owner_keywords]
     tasks: List[WikiTask] = []
@@ -1261,6 +1406,7 @@ def parse_tasks_from_page(
     for tbl_idx, (section_heading, rows) in enumerate(parser.tables):
         if len(rows) < 2:
             continue
+        tbl_link_rows = parser.table_links[tbl_idx] if tbl_idx < len(parser.table_links) else []
         header_idx = find_header_row_index(rows)
         headers = rows[header_idx]
         col_map = map_columns(headers)
@@ -1270,12 +1416,22 @@ def parse_tasks_from_page(
         matched_in_table = 0
         current_banner_ticket = ""
         current_banner_title = ""
+        current_banner_raw = ""
+        current_banner_links: List[Tuple[str, str]] = []
         has_done_date_col = bool(col_map["done_date"])
 
-        for row in rows[header_idx + 1 :]:
+        for rel_r_idx, row in enumerate(rows[header_idx + 1 :]):
+            actual_r_idx = header_idx + 1 + rel_r_idx
+            row_cell_links = tbl_link_rows[actual_r_idx] if actual_r_idx < len(tbl_link_rows) else []
+            flat_row_links: List[Tuple[str, str]] = []
+            for cl in row_cell_links:
+                flat_row_links.extend(cl)
+
             banner_text = is_banner_row(row)
             if banner_text is not None:
+                current_banner_raw = banner_text.strip()
                 current_banner_ticket, current_banner_title = parse_banner_row(banner_text)
+                current_banner_links = list(flat_row_links)
                 continue
 
             row_joined = " ".join(c for c in row if c)
@@ -1373,6 +1529,38 @@ def parse_tasks_from_page(
             final_title = current_banner_title or clean_subtask
             tid = make_task_id(page_id or page_title, raw_subtask, seen_task_ids)
 
+            # 汇总任务关联链接：子任务行超链接 -> Banner 分组行超链接 -> 页面顶部承接清单关联链接 -> 工单 Jira 直达
+            combined_raw_links: List[Tuple[str, str]] = []
+            combined_raw_links.extend(flat_row_links)
+            combined_raw_links.extend(current_banner_links)
+            if ticket_id and ticket_id in doc_links_by_ticket:
+                combined_raw_links.extend(doc_links_by_ticket[ticket_id])
+            norm_grp = normalize_detail_key(current_banner_title or final_title)
+            if norm_grp and norm_grp in doc_links_by_title:
+                combined_raw_links.extend(doc_links_by_title[norm_grp])
+
+            related_links: List[Dict[str, object]] = []
+            seen_link_urls: set[str] = set()
+            for anchor_txt, raw_href in combined_raw_links:
+                norm_url = _normalize_wiki_link_url(raw_href, wiki_base_url)
+                if not norm_url or norm_url in seen_link_urls:
+                    continue
+                seen_link_urls.add(norm_url)
+                related_links.append(_classify_related_link(norm_url, anchor_txt, from_wiki=True))
+
+            if ticket_id and jira_base:
+                auto_jira_url = f"{jira_base}/browse/{ticket_id}"
+                if not any(ticket_id.lower() in str(x.get("url", "")).lower() for x in related_links):
+                    related_links.append(
+                        {
+                            "label": "Jira 需求单",
+                            "title": f"{ticket_id}（查看 PRD / 需求详情）",
+                            "url": auto_jira_url,
+                            "kind": "jira",
+                            "from_wiki": False,
+                        }
+                    )
+
             matched_in_table += 1
             tasks.append(
                 WikiTask(
@@ -1397,6 +1585,8 @@ def parse_tasks_from_page(
                     owner_matched=owner_hit,
                     platform_hint="、".join(platform_hints),
                     note=note,
+                    banner_raw=current_banner_raw,
+                    related_links=related_links,
                     source_page=page_title,
                     raw_row=" | ".join(row),
                 )
@@ -2251,6 +2441,20 @@ def _merge_overrides_into_state(raw_state: Dict[str, object]) -> Dict[str, objec
                 platforms = []
             platforms = merge_uniapp_platforms([str(p) for p in platforms])
             task["platforms"] = platforms
+            if not task.get("links") and task.get("ticket_id"):
+                tk = str(task.get("ticket_id", "")).strip()
+                p_url = str(task.get("page_url", "") or it.get("page_url", ""))
+                jb = _infer_jira_base_url(p_url or DEFAULT_WIKI_BASE_URL)
+                if tk and jb:
+                    task["links"] = [
+                        {
+                            "label": "Jira 需求单",
+                            "title": f"{tk}（查看 PRD / 需求详情）",
+                            "url": f"{jb}/browse/{tk}",
+                            "kind": "jira",
+                            "from_wiki": False,
+                        }
+                    ]
             ov = overrides.get(tid)
 
             sub_items, eff_done, eff_date, wiki_dirty, has_local_sub = _build_sub_items_for_task(
@@ -2342,6 +2546,10 @@ def build_app_state(cfg: Config, ref_today: dt.date, use_cache_only: bool = Fals
                 "effort_days": _parse_effort_float(t.effort_days),
                 "effort_text": t.effort_days,
                 "branch": t.branch,
+                "note": t.note,
+                "banner_raw": t.banner_raw,
+                "page_url": t.page_url or f"{cfg.wiki_base_url}/pages/viewpage.action?pageId={t.page_id}",
+                "links": t.related_links,
                 "wiki_done": wiki_done,
                 "wiki_done_date": t.done_date_raw,
                 "done": wiki_done,

@@ -1,10 +1,10 @@
 {
-  "version": "1.1.1",
-  "build": "5",
-  "published_at": "2026-11-27T07:57:11Z",
-  "download_url": "https://github.com/boli9527/SprintBar/releases/download/v1.1.1/SprintBar.zip",
-  "dmg_url": "https://github.com/boli9527/SprintBar/releases/download/v1.1.1/SprintBar-1.1.1.dmg",
-  "html_url": "https://github.com/boli9527/SprintBar/releases/tag/v1.1.1",
-  "sha256": "3cbd9c5215303e45da1ca40992df6c98ab1283e9f9cc09cd4ea345079e769cfb",
-  "notes": "优化任务卡片主副标题层级；修复Wiki回写整行标绿、HTML实体解码与跨行对齐"
+  "version": "1.2.0",
+  "build": "6",
+  "published_at": "2026-11-27T10:09:42Z",
+  "download_url": "https://github.com/boli9527/SprintBar/releases/download/v1.2.0/SprintBar.zip",
+  "dmg_url": "https://github.com/boli9527/SprintBar/releases/download/v1.2.0/SprintBar-1.2.0.dmg",
+  "html_url": "https://github.com/boli9527/SprintBar/releases/tag/v1.2.0",
+  "sha256": "ce71994836b8a0f294e95113cfba70a65d03b4e056436f615f6bb25282010a5b",
+  "notes": "任务支持直接复制（含一键复制与提交前缀）及折叠展开查看 PRD/Jira/设计稿等关联链接"
 }

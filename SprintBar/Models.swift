@@ -44,6 +44,23 @@ struct PlatformSubItem: Codable, Identifiable, Equatable {
     }
 }
 
+struct TaskLink: Codable, Identifiable, Equatable, Hashable {
+    var id: String { url }
+    let label: String
+    let title: String
+    let url: String
+    let kind: String
+    let fromWiki: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case title
+        case url
+        case kind
+        case fromWiki = "from_wiki"
+    }
+}
+
 struct IterationPayload: Codable, Identifiable {
     var id: String { pageID.isEmpty ? title : pageID }
     let pageID: String
@@ -97,6 +114,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
     let effortDays: Double
     let effortText: String
     let branch: String
+    let note: String?
+    let bannerRaw: String?
+    let pageURL: String?
+    let links: [TaskLink]?
     let wikiDone: Bool
     let wikiDoneDate: String
     let done: Bool
@@ -116,6 +137,10 @@ struct TaskItem: Codable, Identifiable, Equatable {
         case effortDays = "effort_days"
         case effortText = "effort_text"
         case branch
+        case note
+        case bannerRaw = "banner_raw"
+        case pageURL = "page_url"
+        case links
         case wikiDone = "wiki_done"
         case wikiDoneDate = "wiki_done_date"
         case done
@@ -142,6 +167,38 @@ struct TaskItem: Codable, Identifiable, Equatable {
             return effortDays * Double(checkableDone) / Double(max(1, checkableTotal))
         }
         return done ? effortDays : 0.0
+    }
+
+    var resolvedLinks: [TaskLink] { links ?? [] }
+    var hasExplicitWikiLinks: Bool { resolvedLinks.contains(where: { $0.fromWiki == true }) }
+    var cleanNote: String { (note ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    var cleanBannerRaw: String { (bannerRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var hasExpandableDetails: Bool {
+        !resolvedLinks.isEmpty || !cleanNote.isEmpty || (!cleanBannerRaw.isEmpty && cleanBannerRaw != subtaskTitle) || !(pageURL ?? "").isEmpty
+    }
+
+    var copyableTaskText: String {
+        let platPrefix = platforms.isEmpty ? "" : "【\(platforms.joined(separator: "/"))】"
+        var header = "\(platPrefix)\(subtaskTitle)"
+        var meta: [String] = []
+        if !ticketID.isEmpty { meta.append(ticketID) }
+        if !groupTitle.isEmpty && groupTitle != subtaskTitle { meta.append(groupTitle) }
+        if !meta.isEmpty {
+            header += "（\(meta.joined(separator: " · "))）"
+        }
+        return header
+    }
+
+    var gitCommitPrefix: String {
+        let platTag = platforms.isEmpty ? "" : "【\(platforms.first ?? "")】"
+        let reqName = (!groupTitle.isEmpty ? groupTitle : subtaskTitle)
+            .replacingOccurrences(of: " ", with: "")
+        let detail = subtaskTitle.replacingOccurrences(of: " ", with: "")
+        if !ticketID.isEmpty {
+            return "\(ticketID)-\(reqName)-\(platTag)\(detail)"
+        }
+        return "\(reqName)-\(platTag)\(detail)"
     }
 }
 

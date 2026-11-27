@@ -880,6 +880,8 @@ private struct TaskRowCard: View {
     let onToggleTask: () -> Void
     let onToggleSub: (PlatformSubItem) -> Void
     @State private var isHovered = false
+    @State private var isExpanded = false
+    @State private var copiedKind: String? = nil
 
     private var mainCircleColor: Color {
         if task.done {
@@ -889,6 +891,43 @@ private struct TaskRowCard: View {
             return .orange
         }
         return .secondary.opacity(0.45)
+    }
+
+    private func copyToPasteboard(_ text: String, tag: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedKind = tag
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            if copiedKind == tag {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copiedKind = nil
+                }
+            }
+        }
+    }
+
+    private func openURLString(_ raw: String) {
+        if let u = URL(string: raw) {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    private func linkStyle(for kind: String) -> (icon: String, color: Color) {
+        switch kind {
+        case "prd":
+            return ("doc.text.fill", .orange)
+        case "design":
+            return ("paintbrush.pointed.fill", .pink)
+        case "jira":
+            return ("ticket.fill", .blue)
+        case "wiki":
+            return ("book.pages.fill", .teal)
+        default:
+            return ("link", .indigo)
+        }
     }
 
     var body: some View {
@@ -924,36 +963,89 @@ private struct TaskRowCard: View {
                 .help(task.isMultiPlatform ? "一键全选/取消全部端（也可在下方逐个端打钩）" : "切换本地完成状态")
 
                 VStack(alignment: .leading, spacing: 4) {
-                    // 主标题（大字加粗）：展示具体子任务内容，一眼区分不同任务
-                    HStack(alignment: .top, spacing: 6) {
+                    // 主标题（大字加粗，可直接选中复制，右侧带极简复制按钮与展开小箭头）
+                    HStack(alignment: .top, spacing: 5) {
                         Text(task.subtaskTitle)
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(task.done ? .secondary : .primary)
                             .strikethrough(task.done, color: .secondary.opacity(0.6))
                             .lineSpacing(1.5)
+                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 2)
 
-                        if task.isMultiPlatform {
-                            Text("\(task.checkableDone)/\(task.checkableTotal)端")
-                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    (task.done ? Color.green : (task.isPartiallyDone ? Color.orange : Color.blue)).opacity(0.14),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(task.done ? Color.green : (task.isPartiallyDone ? Color.orange : Color.blue))
-                        }
+                        HStack(spacing: 4) {
+                            if task.isMultiPlatform {
+                                Text("\(task.checkableDone)/\(task.checkableTotal)端")
+                                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        (task.done ? Color.green : (task.isPartiallyDone ? Color.orange : Color.blue)).opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(task.done ? Color.green : (task.isPartiallyDone ? Color.orange : Color.blue))
+                            }
 
-                        if task.dirty {
-                            Text("待同步")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .padding(.horizontal, 5.5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.orange.opacity(0.16), in: Capsule())
-                                .foregroundStyle(.orange)
+                            if task.dirty {
+                                Text("待同步")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+
+                            // 极简一键复制按钮（悬停或刚复制时高亮展示）
+                            Button {
+                                copyToPasteboard(task.copyableTaskText, tag: "main")
+                            } label: {
+                                Image(systemName: copiedKind == "main" ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(copiedKind == "main" ? Color.green : Color.secondary)
+                                    .frame(width: 18, height: 18)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(Color.primary.opacity(isHovered || copiedKind == "main" ? 0.06 : 0.0))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(isHovered || copiedKind == "main" || isExpanded ? 1.0 : 0.45)
+                            .help("复制任务信息（右键卡片可复制更多格式）")
+
+                            // 展开关联 PRD / 需求详情的小箭头
+                            if task.hasExpandableDetails {
+                                Button {
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                                        isExpanded.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        if task.hasExplicitWikiLinks {
+                                            Image(systemName: "link")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(isExpanded ? Color.accentColor : Color.secondary)
+                                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                                    }
+                                    .padding(.horizontal, 4.5)
+                                    .frame(height: 18)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(
+                                                isExpanded
+                                                    ? Color.accentColor.opacity(0.12)
+                                                    : Color.primary.opacity(isHovered ? 0.06 : 0.0)
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(isExpanded ? "收起相关详情" : "展开查看 PRD / 需求链接与详情")
+                            }
                         }
                     }
 
@@ -965,6 +1057,7 @@ private struct TaskRowCard: View {
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
+                                    .textSelection(.enabled)
                             }
 
                             if !task.ticketID.isEmpty {
@@ -974,6 +1067,7 @@ private struct TaskRowCard: View {
                                     .padding(.vertical, 1)
                                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
                                     .foregroundStyle(.tertiary)
+                                    .textSelection(.enabled)
                             }
                         }
                     }
@@ -1085,6 +1179,13 @@ private struct TaskRowCard: View {
                 }
                 .padding(.leading, 28)
             }
+
+            // 可折叠关联信息面板（PRD / Jira / 设计稿 / 备注 / 快捷复制）
+            if isExpanded && task.hasExpandableDetails {
+                expandedDetailDrawer
+                    .padding(.leading, 28)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
@@ -1108,5 +1209,177 @@ private struct TaskRowCard: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .contextMenu {
+            Button("复制任务内容") {
+                copyToPasteboard(task.copyableTaskText, tag: "main")
+            }
+            Button("复制纯任务标题") {
+                copyToPasteboard(task.subtaskTitle, tag: "main")
+            }
+            if !task.ticketID.isEmpty {
+                Button("复制工单号（\(task.ticketID)）") {
+                    copyToPasteboard(task.ticketID, tag: "main")
+                }
+            }
+            Button("复制 Git 提交前缀") {
+                copyToPasteboard(task.gitCommitPrefix, tag: "commit")
+            }
+            if !task.resolvedLinks.isEmpty {
+                Divider()
+                ForEach(task.resolvedLinks) { link in
+                    Button("打开 \(link.label)：\(link.title)") {
+                        openURLString(link.url)
+                    }
+                }
+            }
+        }
+    }
+
+    private var expandedDetailDrawer: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if !task.cleanBannerRaw.isEmpty && task.cleanBannerRaw != task.subtaskTitle {
+                Text(task.cleanBannerRaw)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(1.5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !task.cleanNote.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    Text(task.cleanNote)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !task.resolvedLinks.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(task.resolvedLinks) { link in
+                        let style = linkStyle(for: link.kind)
+                        HStack(spacing: 6) {
+                            Button {
+                                openURLString(link.url)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: style.icon)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(style.color)
+                                        .frame(width: 14)
+
+                                    Text(link.label)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(style.color)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(style.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 3.5))
+
+                                    Text(link.title)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.primary.opacity(0.85))
+                                        .lineLimit(1)
+
+                                    Spacer(minLength: 4)
+
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(link.url)
+
+                            Button {
+                                copyToPasteboard(link.url, tag: link.url)
+                            } label: {
+                                Image(systemName: copiedKind == link.url ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(copiedKind == link.url ? Color.green : Color.secondary)
+                                    .frame(width: 16, height: 16)
+                            }
+                            .buttonStyle(.plain)
+                            .help("复制链接地址")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+                        )
+                    }
+                }
+            }
+
+            // 底部轻量快捷操作栏
+            HStack(spacing: 6) {
+                drawerActionChip(
+                    icon: copiedKind == "commit" ? "checkmark" : "terminal",
+                    title: copiedKind == "commit" ? "已复制提交前缀" : "复制提交前缀",
+                    isHighlighted: copiedKind == "commit"
+                ) {
+                    copyToPasteboard(task.gitCommitPrefix, tag: "commit")
+                }
+
+                drawerActionChip(
+                    icon: copiedKind == "raw" ? "checkmark" : "doc.on.clipboard",
+                    title: copiedKind == "raw" ? "已复制原文" : "复制 Wiki 原文",
+                    isHighlighted: copiedKind == "raw"
+                ) {
+                    copyToPasteboard(task.rawSubtask, tag: "raw")
+                }
+
+                Spacer()
+
+                if let pURL = task.pageURL, !pURL.isEmpty {
+                    Button {
+                        openURLString(pURL)
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Text("Wiki 原表")
+                            Image(systemName: "arrow.up.right")
+                        }
+                        .font(.system(size: 9.8, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.7)
+        )
+    }
+
+    private func drawerActionChip(icon: String, title: String, isHighlighted: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 9.8, weight: .medium))
+            }
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(isHighlighted ? Color.green.opacity(0.15) : Color.primary.opacity(0.06))
+            )
+            .foregroundStyle(isHighlighted ? Color.green : Color.secondary)
+        }
+        .buttonStyle(.plain)
     }
 }
